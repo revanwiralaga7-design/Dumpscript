@@ -4,10 +4,30 @@ File: **`dex_dump.lua`** (Dex Explorer asli + fitur Dump JSON)
 
 ## Fitur yang ditambahkan
 
-1. **Tombol `Dump`** di toolbar Explorer (sebelah kanan search bar) — langsung dump seluruh game
+1. **Tombol `Dump`** di toolbar Explorer — dump **dengan source** (cepat: baca `.Source` langsung)
 2. **Menu klik kanan** di Explorer:
-   - **Dump Game to JSON** — dump semua instance dari `game`
-   - **Dump Selection to JSON** — dump cuma instance yang lo select (bisa lebih dari satu)
+   - **Dump Game MAX (everything)** — default: semua instance + semua properti (engine `getproperties` 1 panggilan) + source + attributes + tags + nil instances + loaded modules + timing
+- (lama) `Dump Game (with source)` → sekarang MAX
+   - **Dump Selection (with source)** — sama, cuma selection
+   - **Dump Game/Selection - force decompile (SLOW)** — paksa decompile semua (cuma kalau `.Source` diblokir game)
+   - **Dump Game (structure only)** — tanpa kode, paling cepat
+
+### Kenapa dulu 1 jam?
+
+Dulu **selalu decompile semua script** + yield 2x tiap script. Padahal Dex asli cepat karena Script Viewer cuma decompile **1 script pas lo klik**. Sekarang:
+
+- Default baca **`.Source`** dulu (instant, kayak properti biasa)
+- Decompile jadi **fallback** doang (kalau Source kosong/kedbokir)
+- Yield cukup **1x setelah** decompile yang beneran jalan
+
+### Kenapa dulu 1 jam?
+
+Decompile **semua** script tiap dump + yield dobel tiap script = lambat parah. Dex asli cepat karena cuma bangun tree. Sekarang:
+
+- **Default = tanpa source** (kayak Dex, cepat)
+- Source/opt-in lewat menu **(SLOW)** — yield cukup 1x per script
+- Progress ke **`dex/dump/LAST_DUMP.txt`** (instances naik) — kalau lo keluar, file dump & progress tetap ada
+- Kalau executor gak punya `appendfile`: nulis **part file** tiap 200 instance, digabung otomatis di akhir
 
 ## Isi dump (JSON)
 
@@ -84,7 +104,8 @@ Dump versi lama nge-block render thread (baca semua properti + decompile + bikin
 2. Tombol toolbar nunjukin progress (`...` → angka count → `OK`) — selama angkanya naik, aman
 3. Peta super gede → pakai **klik kanan → Dump Selection** dulu buat area penting (remotes/scripts), bukan full game
 4. Hitch kecil sesekali pas decompile itu normal (decompile emang berat di executor) — yang bahaya kalau **freeze total**, itu udah gak kejadian di build ini
-5. Kalau file `dex/dump/*.json` ketutup gak sempurna (dump ke-interupsi), dump ulang aja — file lama boleh dihapus
+5. Cek **`dex/dump/LAST_DUMP.txt`** buat tau file mana yang lagi/sudah ditulis + progress count-nya
+6. Kalau keluar Roblox di tengah dump: file sebagian tetap ada (streaming/part file) — dump ulang buat versi lengkap
 
 ## Catatan teknis
 

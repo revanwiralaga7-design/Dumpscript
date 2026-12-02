@@ -942,6 +942,9 @@ local EmbeddedModules = {
 					context:AddDivider()
 					context:AddRegistered("DUMP_FULL", dumpRunning)
 					context:AddRegistered("DUMP_SELECTION", dumpRunning or #sList == 0)
+					context:AddRegistered("DUMP_FULL_SRC", dumpRunning)
+					context:AddRegistered("DUMP_SELECTION_SRC", dumpRunning or #sList == 0)
+					context:AddRegistered("DUMP_FULL_NOSRC", dumpRunning)
 				end
 				-- context:AddRegistered("SAVE_INST")
 				-- context:AddRegistered("CALL_FUNCTION")
@@ -1513,12 +1516,24 @@ local EmbeddedModules = {
 					Explorer.HideNilInstances()
 				end})
 
-				context:Register("DUMP_FULL",{Name = "Dump Game to JSON", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
-					Explorer.DumpAll("game")
+				context:Register("DUMP_FULL",{Name = "Dump Game MAX (everything)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.DumpAll("game", {})
 				end})
 
-				context:Register("DUMP_SELECTION",{Name = "Dump Selection to JSON", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
-					Explorer.DumpAll("selection")
+				context:Register("DUMP_SELECTION",{Name = "Dump Selection MAX", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.DumpAll("selection", {})
+				end})
+
+				context:Register("DUMP_FULL_SRC",{Name = "Dump Game - force decompile (SLOW)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.DumpAll("game", {forceDecompile = true})
+				end})
+
+				context:Register("DUMP_SELECTION_SRC",{Name = "Dump Selection - force decompile (SLOW)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.DumpAll("selection", {forceDecompile = true})
+				end})
+
+				context:Register("DUMP_FULL_NOSRC",{Name = "Dump Game (structure only)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.DumpAll("game", {includeSources = false})
 				end})
 
 				Explorer.RightClickContext = context
@@ -2205,7 +2220,8 @@ local EmbeddedModules = {
 							if k > maxN then maxN = k end
 						end
 					end
-					if isArray and n > 0 and maxN == n then
+					-- BUGFIX: empty table must be [] not {} (Remotes/Scripts)
+					if isArray and (n == 0 or maxN == n) then
 						local parts = {}
 						for i = 1, n do
 							parts[#parts + 1] = jsonEncodeVal(v[i])
@@ -2316,7 +2332,14 @@ local EmbeddedModules = {
 				end
 			end
 
+			--// MAX OPTIMIZED DUMP ENGINE --//
+			-- Fast path: getproperties() = 1 native call for ALL props.
+			-- Fallback: cached per-class name list + pcall.
+			-- Yields only every N instances (not per-property) so dump flies.
+
 			local classPropNameCache = {}
+			local getpropsFn = (type(getproperties) == "function") and getproperties or nil
+			local gettagsFn = (type(gettags) == "function") and gettags or nil
 
 			local function getPropNamesForClass(className)
 				local cached = classPropNameCache[className]
@@ -2339,17 +2362,33 @@ local EmbeddedModules = {
 				return names
 			end
 
-			local function getDumpProperties(obj, className, budget)
+			local function sanitizeInto(props, key, val)
+				local sv = sanitizeValue(val)
+				if sv ~= nil then props[key] = sv end
+			end
+
+			local function getDumpProperties(obj, className)
 				local props = {}
+				-- FAST: one native call returns every readable property
+				if getpropsFn then
+					local ok, all = pcall(getpropsFn, obj)
+					if ok and type(all) == "table" then
+						for k, v in pairs(all) do
+							if type(k) == "string" and v ~= nil then
+								sanitizeInto(props, k, v)
+							end
+						end
+						return props
+					end
+				end
+				-- FALLBACK: walk API class chain (names cached per class)
 				local names = getPropNamesForClass(className)
 				for i = 1, #names do
 					local pname = names[i]
 					local ok, val = pcall(function() return obj[pname] end)
 					if ok and val ~= nil then
-						local sv = sanitizeValue(val)
-						if sv ~= nil then props[pname] = sv end
+						sanitizeInto(props, pname, val)
 					end
-					if budget then budget() end
 				end
 				return props
 			end
@@ -2367,6 +2406,17 @@ local EmbeddedModules = {
 				return out
 			end
 
+			local function getDumpTags(obj)
+				if not gettagsFn then return nil end
+				local ok, tags = pcall(gettagsFn, obj)
+				if ok and type(tags) == "table" and #tags > 0 then
+					local out = {}
+					for i = 1, #tags do out[i] = tostring(tags[i]) end
+					return out
+				end
+				return nil
+			end
+
 			local function safeFullName(obj)
 				local ok, path = pcall(function() return obj:GetFullName() end)
 				if ok and type(path) == "string" and #path > 0 then return path end
@@ -2374,17 +2424,32 @@ local EmbeddedModules = {
 				return ok2 and tostring(name) or "[Unknown]"
 			end
 
-			Explorer.DumpAll = function(mode)
+			local function parentFromPath(path)
+				-- "A.B.C" -> "A.B"  (no extra GetFullName call)
+				local parent = path:match("^(.*)%.[^%.]+$")
+				return parent
+			end
+
+			-- opts: includeSources (default true), forceDecompile, includeProperties (default true),
+			--       includeNil (default true), includeTags (default true)
+			Explorer.DumpAll = function(mode, opts)
+				opts = opts or {}
+				local includeSources = opts.includeSources ~= false
+				local forceDecompile = opts.forceDecompile == true
+				local includeProperties = opts.includeProperties ~= false
+				local includeNil = opts.includeNil ~= false
+				local includeTags = opts.includeTags ~= false
+
 				if dumpRunning then
 					dumpNotify("Dump already running...")
 					return
 				end
 				if not env.writefile then
-					dumpNotify("writefile not available in this executor")
+					dumpNotify("writefile not available")
 					return
 				end
 				if not env.makefolder then
-					dumpNotify("makefolder not available in this executor")
+					dumpNotify("makefolder not available")
 					return
 				end
 
@@ -2406,34 +2471,61 @@ local EmbeddedModules = {
 				end
 
 				dumpRunning = true
+				local t0 = tick()
 				if dumpButtonRef then dumpButtonRef.Text = "..." end
-				dumpNotify("Dump started - game may hitch briefly, stay on this server")
+
+				local modeLabel = (forceDecompile and "FORCE DECOMPILE")
+					or (includeSources and "with source") or "structure"
+				dumpNotify("Dump MAX started (" .. modeLabel .. ") - " ..
+					(getpropsFn and "fast props" or "props") ..
+					(gettagsFn and "+tags" or ""))
 
 				task.spawn(function()
 					local okAll, err = pcall(function()
 						local count = 0
 						local scriptCount = 0
 						local remoteCount = 0
+						local decompiledCount = 0
+						local sourcePropCount = 0
+						local nilCount = 0
 						local remotes = {}
 						local scripts = {}
 
-						-- Time-sliced yield: keep each frame under ~12ms of dump work
+						-- Yield every 150 instances OR when a frame slice is used up.
+						-- Much less frequent than before = much faster.
 						local lastYield = tick()
 						local function budget()
-							if tick() - lastYield >= 0.012 then
+							if tick() - lastYield >= 0.050 then
 								if dumpButtonRef then dumpButtonRef.Text = tostring(count) end
 								task.wait()
 								lastYield = tick()
 							end
 						end
 
-						local useAppend = (env.appendfile ~= nil)
 						pcall(function() env.makefolder("dex") end)
 						pcall(function() env.makefolder("dex/dump") end)
 
+						local useAppend = (env.appendfile ~= nil)
 						local stamp = os.date("%Y%m%d_%H%M%S")
-						local fileName = string.format("dex/dump/%s_%s_%s.json",
+						local baseName = string.format("dex/dump/%s_%s_%s",
 							tostring(game.PlaceId), mode or "game", stamp)
+						local fileName = baseName .. ".json"
+
+						local function writeBreadCrumb(status)
+							pcall(function()
+								env.writefile("dex/dump/LAST_DUMP.txt",
+									"file: " .. fileName .. "\r\n" ..
+									"status: " .. status .. "\r\n" ..
+									"instances: " .. count .. "\r\n" ..
+									"scripts: " .. scriptCount .. "\r\n" ..
+									"sources: " .. sourcePropCount .. "\r\n" ..
+									"decompiled: " .. decompiledCount .. "\r\n" ..
+									"nil: " .. nilCount .. "\r\n" ..
+									"propsEngine: " .. (getpropsFn and "getproperties" or "pcall-fallback") .. "\r\n" ..
+									"updated: " .. os.date())
+							end)
+						end
+						writeBreadCrumb("running")
 
 						local meta = {
 							placeId = game.PlaceId,
@@ -2443,21 +2535,41 @@ local EmbeddedModules = {
 							executor = env.executor,
 							robloxVersion = Main.RobloxVersion,
 							mode = mode or "game",
-							dumpedBy = "Dex Dump Feature",
-							streamed = useAppend,
+							includeSources = includeSources,
+							forceDecompile = forceDecompile,
+							includeProperties = includeProperties,
+							includeNil = includeNil,
+							includeTags = includeTags,
+							propsEngine = getpropsFn and "getproperties" or "pcall",
+							hasTags = gettagsFn ~= nil,
+							dumpedBy = "Dex Dump MAX",
 						}
 						local metaJson = jsonEncodeVal(meta)
 
 						local firstInstance = true
 						local pending = {}
 						local pendingBytes = 0
+						local pendingCount = 0
 						local fallbackChunks = {}
+						local fallbackCount = 0
+						local partIndex = 0
 
 						local function flushPending()
 							if #pending == 0 then return end
 							env.appendfile(fileName, table.concat(pending))
 							table.clear(pending)
 							pendingBytes = 0
+							pendingCount = 0
+						end
+
+						local function flushParts(force)
+							if fallbackCount == 0 then return end
+							if not force and fallbackCount < 300 then return end
+							partIndex = partIndex + 1
+							local partFile = string.format("%s.part%03d.json", baseName, partIndex)
+							env.writefile(partFile, "{\"instances\":[" .. table.concat(fallbackChunks) .. "]}")
+							table.clear(fallbackChunks)
+							fallbackCount = 0
 						end
 
 						local function emitInstance(instJson)
@@ -2469,14 +2581,17 @@ local EmbeddedModules = {
 							if useAppend then
 								pending[#pending + 1] = piece
 								pendingBytes = pendingBytes + #piece
-								-- flush ~64KB at a time so memory stays flat
-								if pendingBytes >= 65536 then
+								pendingCount = pendingCount + 1
+								-- flush less often: 128KB or 150 instances
+								if pendingBytes >= 131072 or pendingCount >= 150 then
 									flushPending()
 									budget()
 								end
 							else
 								fallbackChunks[#fallbackChunks + 1] = piece
-								if #fallbackChunks % 40 == 0 then
+								fallbackCount = fallbackCount + 1
+								if fallbackCount >= 300 then
+									flushParts(false)
 									budget()
 								end
 							end
@@ -2486,59 +2601,61 @@ local EmbeddedModules = {
 							env.writefile(fileName, "{\"meta\":" .. metaJson .. ",\"instances\":[")
 						end
 
-						local function process(obj)
-							count = count + 1
-							budget()
-
+						local function buildEntry(obj)
 							local className = "?"
 							local okC, cn = pcall(function() return obj.ClassName end)
 							if okC then className = cn end
 
+							local path = safeFullName(obj)
 							local entry = {
-								path = safeFullName(obj),
+								path = path,
 								class = className,
 							}
+							-- parent derived from path string (saves GetFullName)
+							local parentPath = parentFromPath(path)
+							if parentPath then entry.parentPath = parentPath end
 
 							local okN, nm = pcall(function() return obj.Name end)
 							if okN then entry.name = nm end
-
-							local okP, par = pcall(function() return obj.Parent end)
-							if okP and par then entry.parentPath = safeFullName(par) end
 
 							local okR, ro = pcall(function()
 								return obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent")
 							end)
 							if okR and ro then
 								remoteCount = remoteCount + 1
-								remotes[#remotes + 1] = {path = entry.path, class = className}
+								remotes[#remotes + 1] = {path = path, class = className}
 							end
 
 							local okL, isLua = pcall(function() return obj:IsA("LuaSourceContainer") end)
 							if okL and isLua then
 								scriptCount = scriptCount + 1
-								local srcEntry = {path = entry.path, class = className}
+								local srcEntry = {path = path, class = className}
 
-								local wantDecompile = env.decompile
-									and env.isViableDecompileScript
-									and env.isViableDecompileScript(obj)
-
-								if wantDecompile then
-									-- yield so a slow decompile doesn't stack on top of prior frame work
-									task.wait()
-									local okD, src = pcall(env.decompile, obj)
-									if okD and type(src) == "string" then
-										entry.source = src
-										srcEntry.decompiled = true
-									end
-									task.wait()
-									lastYield = tick()
-								end
-
-								if not entry.source then
+								if includeSources then
+									-- 1) .Source property (instant)
 									local okS, src = pcall(function() return obj.Source end)
-									if okS and type(src) == "string" then
+									if okS and type(src) == "string" and #src > 0 then
 										entry.source = src
 										srcEntry.sourceProp = true
+										sourcePropCount = sourcePropCount + 1
+									end
+
+									-- 2) decompile only if Source empty (or forced)
+									local needDecompile = (not entry.source) or forceDecompile
+									if needDecompile and env.decompile
+										and env.isViableDecompileScript
+										and env.isViableDecompileScript(obj) then
+										local okD, dsrc = pcall(env.decompile, obj)
+										if okD and type(dsrc) == "string" and #dsrc > 0 then
+											entry.source = dsrc
+											srcEntry.decompiled = true
+											decompiledCount = decompiledCount + 1
+										end
+										if srcEntry.decompiled then
+											if dumpButtonRef then dumpButtonRef.Text = "src " .. decompiledCount end
+											task.wait()
+											lastYield = tick()
+										end
 									end
 								end
 
@@ -2549,12 +2666,30 @@ local EmbeddedModules = {
 								scripts[#scripts + 1] = srcEntry
 							end
 
-							local props = getDumpProperties(obj, className, budget)
-							if next(props) ~= nil then entry.properties = props end
+							if includeProperties then
+								local props = getDumpProperties(obj, className)
+								if next(props) ~= nil then entry.properties = props end
+							end
 
 							local attrs = getDumpAttributes(obj)
 							if attrs then entry.attributes = attrs end
 
+							if includeTags then
+								local tags = getDumpTags(obj)
+								if tags then entry.tags = tags end
+							end
+
+							return entry
+						end
+
+						local function process(obj)
+							count = count + 1
+							if count % 150 == 0 then
+								budget()
+								if count % 1000 == 0 then writeBreadCrumb("running") end
+							end
+
+							local entry = buildEntry(obj)
 							emitInstance(jsonEncodeVal(entry))
 
 							local okCh, children = pcall(function() return obj:GetChildren() end)
@@ -2569,51 +2704,110 @@ local EmbeddedModules = {
 							process(roots[i])
 						end
 
+						-- NIL instances (not in tree but still "everything")
+						if includeNil and mode ~= "selection" and env.getnilinstances then
+							local okN, nils = pcall(env.getnilinstances)
+							if okN and type(nils) == "table" then
+								for i = 1, #nils do
+									local obj = nils[i]
+									local okDesc, isDesc = pcall(function() return obj:IsDescendantOf(game) end) -- BUGFIX: can throw
+								if obj and okDesc and not isDesc then
+										nilCount = nilCount + 1
+										count = count + 1
+										local entry = buildEntry(obj)
+										entry.nilInstance = true
+										emitInstance(jsonEncodeVal(entry))
+										if nilCount % 50 == 0 then budget() end
+									end
+								end
+							end
+						end
+
+						-- Loaded modules (security-relevant: what's actually running)
+						local loadedModules = nil
+						if env.getloadedmodules then
+							local okM, mods = pcall(env.getloadedmodules)
+							if okM and type(mods) == "table" then
+								loadedModules = {}
+								for i = 1, #mods do
+									local m = mods[i]
+									if m then loadedModules[#loadedModules + 1] = safeFullName(m) end
+								end
+							end
+						end
+
+						local elapsed = math.floor((tick() - t0) * 10 + 0.5) / 10
 						local summary = {
 							InstanceCount = count,
 							ScriptCount = scriptCount,
+							SourcePropCount = sourcePropCount,
+							DecompiledCount = decompiledCount,
+							NilInstanceCount = nilCount,
 							RemoteCount = remoteCount,
+							ElapsedSeconds = elapsed,
+							PropsEngine = getpropsFn and "getproperties" or "pcall",
 							Remotes = remotes,
 							Scripts = scripts,
+							LoadedModules = loadedModules,
 						}
 						local summaryJson = jsonEncodeVal(summary)
 
+						local finalPath
 						if useAppend then
 							flushPending()
 							env.appendfile(fileName, "],\"summary\":" .. summaryJson .. "}")
+							finalPath = fileName
 						else
-							local json = "{\"meta\":" .. metaJson
-								.. ",\"instances\":[" .. table.concat(fallbackChunks)
-								.. "],\"summary\":" .. summaryJson .. "}"
-							env.writefile(fileName, json)
-						end
-
-						local okSize, sizeKB = pcall(function()
-							if env.isfile and env.isfile(fileName) then
-								-- size unknown without read; report count only
-							end
-							return 0
-						end)
-
-						dumpNotify(string.format("Saved %s (%d instances, %d scripts)",
-							fileName, count, scriptCount))
-
-						if env.listfiles then
-							pcall(function()
-								local files = env.listfiles("dex/dump")
-								if type(files) == "table" then
-									print("[Dex Dump] Files in dex/dump:")
-									for i = 1, #files do
-										print("  - " .. tostring(files[i]))
+							flushParts(true)
+							if partIndex == 0 then
+								local json = "{\"meta\":" .. metaJson
+									.. ",\"instances\":[" .. table.concat(fallbackChunks)
+									.. "],\"summary\":" .. summaryJson .. "}"
+								env.writefile(fileName, json)
+								finalPath = fileName
+							elseif env.readfile then
+								local parts = {}
+								for pi = 1, partIndex do
+									local partFile = string.format("%s.part%03d.json", baseName, pi)
+									local okR, content = pcall(env.readfile, partFile)
+									if okR and type(content) == "string" then
+										local inner = content:match('^{"instances":%[(.*)%]}$')
+										if inner then parts[#parts + 1] = inner end
 									end
 								end
-							end)
+								local json = "{\"meta\":" .. metaJson
+									.. ",\"instances\":[" .. table.concat(parts, ",")
+									.. "],\"summary\":" .. summaryJson .. "}"
+								env.writefile(fileName, json)
+								finalPath = fileName
+								if env.delfile then
+									for pi = 1, partIndex do
+										pcall(env.delfile, string.format("%s.part%03d.json", baseName, pi))
+									end
+								end
+							else
+								finalPath = baseName .. ".part*.json (" .. partIndex .. " parts)"
+							end
 						end
+
+						writeBreadCrumb("DONE in " .. elapsed .. "s")
+						-- BUGFIX: format needed 5 args, only 4 passed -> false "Dump failed" after save
+						local sourcesFound = 0
+						for si = 1, #scripts do
+							if scripts[si].hasSource then sourcesFound = sourcesFound + 1 end
+						end
+						dumpNotify(string.format("Saved %s | %d inst, %d src, %d nil in %.1fs",
+							tostring(finalPath), count,
+							sourcesFound, nilCount, elapsed))
 					end)
 
 					dumpRunning = false
-					if dumpButtonRef then dumpButtonRef.Text = "Dump" end
 					if not okAll then
+						if dumpButtonRef then dumpButtonRef.Text = "Dump" end
+						pcall(function()
+							env.writefile("dex/dump/LAST_DUMP.txt",
+								"status: FAILED\r\nerror: " .. tostring(err) .. "\r\nupdated: " .. os.date())
+						end)
 						dumpNotify("Dump failed: " .. tostring(err))
 					end
 				end)
@@ -2667,7 +2861,7 @@ local EmbeddedModules = {
 					if btn then
 						dumpButtonRef = btn
 						btn.MouseButton1Click:Connect(function()
-							Explorer.DumpAll("game")
+							Explorer.DumpAll("game", {})
 						end)
 					end
 				end
