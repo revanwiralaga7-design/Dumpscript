@@ -2316,25 +2316,40 @@ local EmbeddedModules = {
 				end
 			end
 
-			local function getDumpProperties(obj)
-				local props = {}
-				local classData = API.Classes[obj.ClassName]
+			local classPropNameCache = {}
+
+			local function getPropNamesForClass(className)
+				local cached = classPropNameCache[className]
+				if cached then return cached end
+				local names = {}
 				local seen = {}
+				local classData = API.Classes[className]
 				while classData do
 					local classProps = classData.Properties
 					for i = 1, #classProps do
-						local prop = classProps[i]
-						local pname = prop.Name
+						local pname = classProps[i].Name
 						if not seen[pname] then
 							seen[pname] = true
-							local ok, val = pcall(function() return obj[pname] end)
-							if ok and val ~= nil then
-								local sv = sanitizeValue(val)
-								if sv ~= nil then props[pname] = sv end
-							end
+							names[#names + 1] = pname
 						end
 					end
 					classData = classData.Superclass
+				end
+				classPropNameCache[className] = names
+				return names
+			end
+
+			local function getDumpProperties(obj, className, budget)
+				local props = {}
+				local names = getPropNamesForClass(className)
+				for i = 1, #names do
+					local pname = names[i]
+					local ok, val = pcall(function() return obj[pname] end)
+					if ok and val ~= nil then
+						local sv = sanitizeValue(val)
+						if sv ~= nil then props[pname] = sv end
+					end
+					if budget then budget() end
 				end
 				return props
 			end
@@ -2392,18 +2407,88 @@ local EmbeddedModules = {
 
 				dumpRunning = true
 				if dumpButtonRef then dumpButtonRef.Text = "..." end
+				dumpNotify("Dump started - game may hitch briefly, stay on this server")
 
 				task.spawn(function()
 					local okAll, err = pcall(function()
-						local instances = {}
-						local summary = {Remotes = {}, Scripts = {}}
 						local count = 0
 						local scriptCount = 0
 						local remoteCount = 0
+						local remotes = {}
+						local scripts = {}
+
+						-- Time-sliced yield: keep each frame under ~12ms of dump work
+						local lastYield = tick()
+						local function budget()
+							if tick() - lastYield >= 0.012 then
+								if dumpButtonRef then dumpButtonRef.Text = tostring(count) end
+								task.wait()
+								lastYield = tick()
+							end
+						end
+
+						local useAppend = (env.appendfile ~= nil)
+						pcall(function() env.makefolder("dex") end)
+						pcall(function() env.makefolder("dex/dump") end)
+
+						local stamp = os.date("%Y%m%d_%H%M%S")
+						local fileName = string.format("dex/dump/%s_%s_%s.json",
+							tostring(game.PlaceId), mode or "game", stamp)
+
+						local meta = {
+							placeId = game.PlaceId,
+							jobId = game.JobId,
+							gameName = game.Name,
+							timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+							executor = env.executor,
+							robloxVersion = Main.RobloxVersion,
+							mode = mode or "game",
+							dumpedBy = "Dex Dump Feature",
+							streamed = useAppend,
+						}
+						local metaJson = jsonEncodeVal(meta)
+
+						local firstInstance = true
+						local pending = {}
+						local pendingBytes = 0
+						local fallbackChunks = {}
+
+						local function flushPending()
+							if #pending == 0 then return end
+							env.appendfile(fileName, table.concat(pending))
+							table.clear(pending)
+							pendingBytes = 0
+						end
+
+						local function emitInstance(instJson)
+							local piece = instJson
+							if not firstInstance then
+								piece = "," .. piece
+							end
+							firstInstance = false
+							if useAppend then
+								pending[#pending + 1] = piece
+								pendingBytes = pendingBytes + #piece
+								-- flush ~64KB at a time so memory stays flat
+								if pendingBytes >= 65536 then
+									flushPending()
+									budget()
+								end
+							else
+								fallbackChunks[#fallbackChunks + 1] = piece
+								if #fallbackChunks % 40 == 0 then
+									budget()
+								end
+							end
+						end
+
+						if useAppend then
+							env.writefile(fileName, "{\"meta\":" .. metaJson .. ",\"instances\":[")
+						end
 
 						local function process(obj)
 							count = count + 1
-							if count % 150 == 0 then task.wait() end
+							budget()
 
 							local className = "?"
 							local okC, cn = pcall(function() return obj.ClassName end)
@@ -2425,20 +2510,30 @@ local EmbeddedModules = {
 							end)
 							if okR and ro then
 								remoteCount = remoteCount + 1
-								summary.Remotes[#summary.Remotes + 1] = {path = entry.path, class = className}
+								remotes[#remotes + 1] = {path = entry.path, class = className}
 							end
 
 							local okL, isLua = pcall(function() return obj:IsA("LuaSourceContainer") end)
 							if okL and isLua then
 								scriptCount = scriptCount + 1
 								local srcEntry = {path = entry.path, class = className}
-								if env.decompile and env.isViableDecompileScript and env.isViableDecompileScript(obj) then
+
+								local wantDecompile = env.decompile
+									and env.isViableDecompileScript
+									and env.isViableDecompileScript(obj)
+
+								if wantDecompile then
+									-- yield so a slow decompile doesn't stack on top of prior frame work
+									task.wait()
 									local okD, src = pcall(env.decompile, obj)
 									if okD and type(src) == "string" then
 										entry.source = src
 										srcEntry.decompiled = true
 									end
+									task.wait()
+									lastYield = tick()
 								end
+
 								if not entry.source then
 									local okS, src = pcall(function() return obj.Source end)
 									if okS and type(src) == "string" then
@@ -2446,20 +2541,21 @@ local EmbeddedModules = {
 										srcEntry.sourceProp = true
 									end
 								end
+
 								if entry.source then
 									srcEntry.hasSource = true
 									srcEntry.sourceLength = #entry.source
 								end
-								summary.Scripts[#summary.Scripts + 1] = srcEntry
+								scripts[#scripts + 1] = srcEntry
 							end
 
-							local props = getDumpProperties(obj)
+							local props = getDumpProperties(obj, className, budget)
 							if next(props) ~= nil then entry.properties = props end
 
 							local attrs = getDumpAttributes(obj)
 							if attrs then entry.attributes = attrs end
 
-							instances[#instances + 1] = entry
+							emitInstance(jsonEncodeVal(entry))
 
 							local okCh, children = pcall(function() return obj:GetChildren() end)
 							if okCh and children then
@@ -2473,38 +2569,34 @@ local EmbeddedModules = {
 							process(roots[i])
 						end
 
-						summary.InstanceCount = count
-						summary.ScriptCount = scriptCount
-						summary.RemoteCount = remoteCount
-
-						local dump = {
-							meta = {
-								placeId = game.PlaceId,
-								jobId = game.JobId,
-								gameName = game.Name,
-								timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-								executor = env.executor,
-								robloxVersion = Main.RobloxVersion,
-								mode = mode or "game",
-								dumpedBy = "Dex Dump Feature",
-							},
-							summary = summary,
-							instances = instances,
+						local summary = {
+							InstanceCount = count,
+							ScriptCount = scriptCount,
+							RemoteCount = remoteCount,
+							Remotes = remotes,
+							Scripts = scripts,
 						}
+						local summaryJson = jsonEncodeVal(summary)
 
-						local json = jsonEncodeVal(dump)
+						if useAppend then
+							flushPending()
+							env.appendfile(fileName, "],\"summary\":" .. summaryJson .. "}")
+						else
+							local json = "{\"meta\":" .. metaJson
+								.. ",\"instances\":[" .. table.concat(fallbackChunks)
+								.. "],\"summary\":" .. summaryJson .. "}"
+							env.writefile(fileName, json)
+						end
 
-						pcall(function() env.makefolder("dex") end)
-						pcall(function() env.makefolder("dex/dump") end)
+						local okSize, sizeKB = pcall(function()
+							if env.isfile and env.isfile(fileName) then
+								-- size unknown without read; report count only
+							end
+							return 0
+						end)
 
-						local stamp = os.date("%Y%m%d_%H%M%S")
-						local fileName = string.format("dex/dump/%s_%s_%s.json",
-							tostring(game.PlaceId), mode or "game", stamp)
-
-						env.writefile(fileName, json)
-
-						local sizeKB = math.floor(#json / 1024)
-						dumpNotify(string.format("Saved %s (%d instances, %d KB)", fileName, count, sizeKB))
+						dumpNotify(string.format("Saved %s (%d instances, %d scripts)",
+							fileName, count, scriptCount))
 
 						if env.listfiles then
 							pcall(function()
